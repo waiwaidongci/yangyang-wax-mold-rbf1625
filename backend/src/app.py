@@ -13,7 +13,7 @@ from src.enums import Role
 from src.errors import configure_errors
 from src.middleware import limit_body, request_context
 from src.models import audit
-from src.routes import auth, datasets, reviews, runs
+from src.routes import auth, datasets, relabel as relabel_routes, reviews, runs
 from src.security import require
 
 
@@ -37,9 +37,10 @@ async def lifespan(_app):
 
 app = FastAPI(title=contract.TITLE, description=contract.WORKFLOW, version="1.0.0", lifespan=lifespan, docs_url=None, redoc_url=None)
 configure_errors(app)
+relabel_routes.register_handlers(app)
 app.middleware("http")(limit_body)
 app.middleware("http")(request_context)
-for router in (auth.router, datasets.router, runs.router, reviews.router):
+for router in (auth.router, datasets.router, runs.router, reviews.router, relabel_routes.router):
     app.include_router(router, prefix="/api")
 
 
@@ -60,6 +61,22 @@ def workflow():
         "observation": contract.Observation.model_json_schema(),
         "parameters": contract.Parameters.model_json_schema(),
         "handoff_rule": contract.RULE, "handoff_route": "/api/runs/{run_id}/release/wax-mold-camera-blocks",
+        "relabel": {
+            "resource": "/api/relabel/trays",
+            "workflow": "whole-tray lost labels: squared-distance one-to-one recovery with the same approved RBF model; unanimous edges only; late records lock pairs; revision-fenced confirmations; crossed-chain peel gate; per-piece read-back.",
+            "routes": {
+                "create_tray": "POST /api/relabel/trays",
+                "recognize": "POST /api/relabel/trays/{tray_id}/recognize",
+                "late_records": "POST /api/relabel/trays/{tray_id}/records",
+                "apply_confirmation": "POST /api/relabel/trays/{tray_id}/apply-confirmations",
+                "peel": "POST /api/relabel/trays/{tray_id}/peels",
+                "subsidize": "POST /api/relabel/trays/{tray_id}/subsidize",
+                "batch_label": "POST /api/relabel/trays/{tray_id}/labeling",
+                "readback": "GET /api/relabel/trays/{tray_id}/readback",
+                "item_history": "GET /api/relabel/trays/{tray_id}/items/{item_id}/history",
+                "similarity_vectors": "POST /api/relabel/similarity-vectors",
+            },
+        },
     }
 
 

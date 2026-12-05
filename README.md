@@ -70,6 +70,54 @@ curl --fail http://127.0.0.1:18321/api/auth/login \
 
 调优字段为 `sigma`。可查阅 `backend/src/domain/algorithm.py` 中的拟合、指标和导出字段。`fixture.py` 固定模拟数据随机种子，作业保存输入哈希及算法参数。演示数据用于验证代码和交接流程，门槛为该模拟团队的验收设置。
 
+## 整盘蜡模掉签找回与重贴
+
+整盘蜡模标签全部脱落、各号各一件时，新增的 `src/domain/relabel/` 子包把交接口令实现为一套可独立运行的工作流引擎（进程内、线程安全、只依赖 numpy；HTTP 层挂在同一 FastAPI 应用的 `/api/relabel` 下，无需 JWT/PostgreSQL/Redis 即可单独启动）。
+
+**规则到实现的对应**
+
+1. **同一获批模型比向量**：掉签前每个原号有一条工况相似度向量，掉签后每件实物有一条复测向量；两侧向量必须由同一个 `ApprovedModel`（默认即 `src/domain/signatures.py` 的显式高斯 RBF：三温差按 `(3,3,2)` 容差归一、对三个名义参照中心取 `exp(-d²/(2σ²))`，σ 默认 1.35）生成。`POST /api/relabel/similarity-vectors` 可直接把四点读数换成向量；也可在建盘时直接提交向量。
+2. **全盘平方距离最小的一对一找回**：代价矩阵 `C[i,j]=‖a_i-b_j‖²`，用纯 Python O(n³) 匈牙利算法求最小权完美匹配（`matching.hungarian` / `recover`，与暴力枚举在随机小矩阵上一致）。
+3. **最优配法都认同的号才贴**：对所选最优边逐条求“禁止该边后的最优值”，凡禁止后代价仍等于全局最优（容差 `1e-9` 相对尺度）说明存在另一个最优配法不含此边；只有属于**全部**最优匹配交集的边进入 `consensus`/`released`。精确对称（如两件向量完全相同）时该子组整体挂起。
+4. **晚到原签记录锁定后再配余件**：`POST /trays/{id}/records` 提交 `{item_id,number}` 记录；冲突（一物两号/一号两物）返回 409；锁定对从矩阵中摘除，剩余件号重新求解，响应给出新的 `revision`。
+5. **认签与贴签确认并发、过时确认拒收**：每次 `recognize`/`records` 提交都使单调 `revision` 加一并换 `recognition_id`。贴签确认带 `expected_revision`（或 `expected_recognition_id`）；与当前版本不符即 `409 stale_label_confirmation`，且不写台账、不动实物当前标签。服务内同一把可重入锁保证检查与提交原子。
+6. **贴错留原回执、串错链全揭才补贴、其余照贴**：所有贴签（含建盘时 `initial_applications` 导入的历史错签回执）只追加进不可变台账，回执号可幂等重放。认签后按“当前标签 vs 目标号”的跟随关系检测置换环，得到串错链（如 `P2 贴 03、P3 贴 06、P6 贴 02` → 链 `P2→P3→P6`），并快照每条链必须揭下的错号。对链内任一件调用 `subsidize` 时，若链上尚有错签未产生对应 `peeled` 事件，返回 `409 wrong_label_chain_open` 并附 `pending_peels`；`POST /labeling` 批量贴放时链成员记为 `blocked`，其余共识/锁定号正常贴出。逐件 `POST /peels`（可带号校验）揭签，全链 cleared 后补贴放行。
+7. **回读**：`GET /trays/{id}/readback` 与 `GET /trays/{id}/items/{item_id}/history` 返回每件按时间排列的 `applied`/`peeled` 事件、`applied_numbers`/`peeled_numbers`、回执号与当前标签；`include_ledger=true` 可导出全量台账。
+
+**独立启动与验证**
+
+```bash
+# 不需要 PostgreSQL/Redis/JWT 的纯工作流服务（端口 19322）
+cd backend
+/opt/solo2611/python/bin/python -m uvicorn src.domain.relabel.app:app --host 127.0.0.1 --port 19322
+
+# 完整编排演示（含断言，打印整条口令的处理轨迹）
+/opt/solo2611/python/bin/python scripts/relabel_demo.py
+
+# 25 条 pytest：匈牙利/共识数学、锁定重配、并发 fencing、链闸门、回读、HTTP 端到端
+/opt/solo2611/python/bin/python -m pytest tests/test_relabel.py -q
+```
+
+经 Compose 全栈时，同一组路由随 `backend` 镜像发布，网关 `http://127.0.0.1:18321/api/relabel/...` 与直连 `http://127.0.0.1:19321/api/relabel/...` 均可访问；`GET /api/workflow` 的 `relabel` 字段列出全部端点。
+
+**最小库用法**
+
+```python
+from src.domain.relabel import RelabelService, TrayInput
+
+svc = RelabelService()
+svc.create_tray(TrayInput(tray_id="t07", item_vectors={...}, number_vectors={...},
+                          initial_applications=[...]))
+plan = svc.recognize("t07")                 # 认签 + 共识 + 串错链
+svc.submit_records("t07", [{"item_id": "P4", "number": "04"}])  # 晚到记录
+svc.confirm_application("t07", "P2", "03", expected_revision=0)  # 过时 -> StaleConfirmation
+svc.peel_label("t07", "P2", "03")           # 揭下链上错签
+svc.subsidize("t07", "P2", expected_revision=2)                # 全链揭净后补贴
+svc.item_history("t07", "P2")               # 回读贴过/揭下的号
+```
+
+新增文件：`backend/src/domain/relabel/`（`matching.py`、`vectors.py`、`chains.py`、`session.py`、`app.py`、`__init__.py`）、`backend/src/schemas/relabel.py`、`backend/src/routes/relabel.py`、`backend/src/services/relabel.py`、`backend/scripts/relabel_demo.py`、`backend/tests/test_relabel.py`；`src/app.py` 已挂载路由与错误处理。
+
 ## 源码
 
 - `backend/src/domain/` 定义观测、算法、复核门槛和样本。
